@@ -541,7 +541,9 @@ def write_config(path, *, key, name, entry, fmt="json", force=False,
         if text.strip():
             text += "\n"
         text += render_toml_section(key, name, entry)
-        p.write_text(text, encoding="utf-8", newline="\n")
+        # Path.write_text(newline=...) is 3.10+; open() gives the same bytes on 3.8.
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
         return {"action": "merged" if bak else "created", "path": str(p), "backup": bak}
 
     # JSON
@@ -569,6 +571,7 @@ def write_config(path, *, key, name, entry, fmt="json", force=False,
     bak = _backup(p) if (backup and existed) else None
     bucket[name] = entry
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n",
-                 encoding="utf-8", newline="\n")
+    # Same reason as above: newline= on write_text needs 3.10.
+    with open(p, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
     return {"action": "merged" if existed else "created", "path": str(p), "backup": bak}
