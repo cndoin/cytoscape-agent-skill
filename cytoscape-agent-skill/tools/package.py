@@ -207,7 +207,8 @@ def main(argv=None):
 
     lines = ["%s  %s" % (_sha256(p), p.name) for p in (zpath, tpath)]
     sums = outdir / "SHA256SUMS"
-    sums.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    with open(sums, "w", encoding="utf-8", newline="\n") as _fh:
+        _fh.write("\n".join(lines) + "\n")
     print("[package] SHA256SUMS:")
     for l in lines:
         print("   ", l)
