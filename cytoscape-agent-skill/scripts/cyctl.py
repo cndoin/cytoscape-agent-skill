@@ -14,6 +14,7 @@ cyctl —— Cytoscape 引擎的确定性驱动层 / Agent Skill 执行器。
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import traceback
 import time
 import urllib.parse
@@ -1124,6 +1126,8 @@ def cmd_do_rest(args):
             body = cyrest.parse_finite_json(args.body)
         except cyrest.NonFiniteJsonNumber:
             fail(EXIT_USAGE, "--body 包含非标准数值或超出有限浮点范围")
+        except cyrest.InvalidJsonUnicode:
+            fail(EXIT_USAGE, "--body 包含未配对 Unicode 代理码点")
         except ValueError as exc:
             fail(EXIT_USAGE, "--body 不是合法 JSON: %s" % exc)
     if args.out:
@@ -1226,6 +1230,40 @@ def _validate_workflow_shape(wf):
         # body 可以是任意合法 JSON 值，不按端点 schema 猜测。
 
 
+@contextlib.contextmanager
+def _manifest_target(path):
+    """在执行工作流前预检溯源清单输出，并保留同目录私有临时文件。"""
+    if not path:
+        yield None
+        return
+
+    tmp = None
+    try:
+        try:
+            # 解析已有符号链接，保持原 write_text 写入链接目标的语义。
+            outp = Path(path).resolve()
+            if outp.exists():
+                if not outp.is_file():
+                    raise ValueError("输出目标必须是普通文件")
+                # 只检查已有文件能否写入，不截断、不创建、不修改正文。
+                fd = os.open(outp, os.O_WRONLY)
+                os.close(fd)
+            outp.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=outp.parent, prefix=".cyctl-manifest-",
+                                             suffix=".part", delete=False) as fh:
+                tmp = Path(fh.name)
+        except (OSError, ValueError, RuntimeError) as exc:
+            fail(EXIT_USAGE, "溯源清单输出路径无效或不可写: %s" % exc)
+
+        yield outp, tmp
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def cmd_run(args):
     """按工作流文件执行，产出可复现的溯源清单。
 
@@ -1246,6 +1284,8 @@ def cmd_run(args):
         wf = cyrest.parse_finite_json(wf_path.read_text(encoding="utf-8"))
     except cyrest.NonFiniteJsonNumber:
         fail(EXIT_USAGE, "工作流包含非标准数值或超出有限浮点范围")
+    except cyrest.InvalidJsonUnicode:
+        fail(EXIT_USAGE, "工作流包含未配对 Unicode 代理码点")
     except ValueError as exc:
         fail(EXIT_USAGE, "工作流文件不是合法 JSON: %s" % exc)
     try:
@@ -1253,6 +1293,11 @@ def cmd_run(args):
     except ValueError as exc:
         fail(EXIT_USAGE, "工作流结构无效: %s" % exc)
 
+    with _manifest_target(args.out) as target:
+        return _execute_workflow(args, wf, wf_path, target)
+
+
+def _execute_workflow(args, wf, wf_path, target):
     base = cyrest.resolve_base_url(args.base_url, args.port)
 
     # 工作流里的相对路径一律相对**工作流文件所在目录**解析，而不是进程 cwd。
@@ -1365,10 +1410,20 @@ def cmd_run(args):
 
     manifest["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
-    if args.out:
-        outp = Path(args.out)
-        outp.parent.mkdir(parents=True, exist_ok=True)
-        outp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    if target is not None:
+        outp, tmp = target
+        try:
+            tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            os.replace(tmp, outp)
+        except OSError as exc:
+            # 运行期间磁盘/权限也可能变化；不把已执行步骤伪装成未执行。
+            # 仍在 stdout 返回执行记录，原有清单不应被半份新清单破坏。
+            manifest["workflow_ok"] = manifest["ok"]
+            manifest["ok"] = False
+            manifest["manifest_output_error"] = "无法保存溯源清单: %s" % exc
+            emit(manifest)
+            return EXIT_USAGE
         log("溯源清单已写入 %s" % outp)
 
     emit(manifest)

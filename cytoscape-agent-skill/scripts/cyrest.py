@@ -36,6 +36,7 @@ __all__ = [
     "DEFAULT_BASE_URL",
     "CyRestError",
     "NonFiniteJsonNumber",
+    "InvalidJsonUnicode",
     "parse_finite_json",
     "resolve_base_url",
     "split_command",
@@ -285,8 +286,37 @@ class NonFiniteJsonNumber(ValueError):
     """JSON 非标准数值常量或本地浮点表示溢出。"""
 
 
+class InvalidJsonUnicode(ValueError):
+    """JSON 文本包含无法编码为 UTF-8 Unicode 标量的孤立代理码点。"""
+
+
+# 正常 JSON 无相关转义时无需遍历整个结果；误命中的字面反斜杠也不会被拒绝。
+_SURROGATE_SOURCE_RE = re.compile(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}|[\ud800-\udfff]")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _assert_unicode_scalars(value):
+    # 深度优先迭代，避免递归限制和一次复制整个大数组。
+    pending = [iter((value,))]
+    while pending:
+        try:
+            item = next(pending[-1])
+        except StopIteration:
+            pending.pop()
+            continue
+        if isinstance(item, str):
+            if _SURROGATE_RE.search(item):
+                raise InvalidJsonUnicode("未配对 Unicode 代理码点")
+        elif isinstance(item, list):
+            pending.append(iter(item))
+        elif isinstance(item, dict):
+            if any(_SURROGATE_RE.search(key) for key in item):
+                raise InvalidJsonUnicode("未配对 Unicode 代理码点")
+            pending.append(iter(item.values()))
+
+
 def parse_finite_json(raw):
-    """解析 JSON，拒绝非标准数值常量及有限浮点表示溢出。"""
+    """解析 JSON，拒绝非标准数值、浮点溢出及不可编码的孤立 Unicode 代理码点。"""
     def reject_constant(_value):
         # Python json.loads 默认接受 NaN / Infinity，但这些不是标准 JSON。
         raise NonFiniteJsonNumber("非标准 JSON 数值常量")
@@ -299,7 +329,32 @@ def parse_finite_json(raw):
             raise NonFiniteJsonNumber("超出有限浮点范围")
         return number
 
-    return json.loads(raw, parse_constant=reject_constant, parse_float=finite_float)
+    result = json.loads(raw, parse_constant=reject_constant, parse_float=finite_float)
+    # JSON 语法允许孤立 surrogate 的转义，Python 也会解码出这种字符串，
+    # 但它不能通过 CLI 的 UTF-8 输出。只在可能出现时验证解析后的值/键。
+    if not isinstance(raw, str) or _SURROGATE_SOURCE_RE.search(raw):
+        _assert_unicode_scalars(result)
+    return result
+
+
+def _http_error_response(exc, url):
+    """保留已知 HTTP 失败状态；不完整的远端诊断正文不能遮掉原始错误。"""
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+        incomplete = False
+    except (OSError, http.client.HTTPException, ValueError):
+        # 错误响应本身也可能中途断开/超时，不能回显残片或改报内部错误。
+        raw = None
+        incomplete = True
+    finally:
+        try:
+            exc.close()
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+    message = "CyREST 返回 HTTP %s" % exc.code
+    if incomplete:
+        message += "（错误正文未完整接收）"
+    return CyRestError(message, status=exc.code, url=url, body=raw)
 
 
 def cyrest_request(method, url, *, params=None, body=None, timeout=120,
@@ -336,10 +391,7 @@ def cyrest_request(method, url, *, params=None, body=None, timeout=120,
             status = resp.status
             content_type = resp.headers.get("Content-Type")
     except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        raise CyRestError(
-            "CyREST 返回 HTTP %s" % e.code, status=e.code, url=url, body=raw,
-        )
+        raise _http_error_response(e, url) from None
     except urllib.error.URLError as e:
         raise CyRestError(
             "无法连接 CyREST（%s）：%s" % (url, e.reason), url=url, kind="not_ready",
@@ -372,6 +424,9 @@ def cyrest_request(method, url, *, params=None, body=None, timeout=120,
             parsed = parse_finite_json(raw)
         except NonFiniteJsonNumber:
             raise CyRestError("CyREST JSON 响应协议错误：包含非标准数值或超出有限浮点范围",
+                              status=status, url=url) from None
+        except InvalidJsonUnicode:
+            raise CyRestError("CyREST JSON 响应协议错误：包含未配对 Unicode 代理码点",
                               status=status, url=url) from None
         except (ValueError, RecursionError):
             raise CyRestError("CyREST JSON 响应协议错误：正文无法解析为 JSON",
@@ -549,10 +604,7 @@ def cyrest_download(operation, base_url, dest, *, method="GET", params=None,
                         digest.update(chunk)
                         written += len(chunk)
             except urllib.error.HTTPError as e:
-                raise CyRestError(
-                    "CyREST 返回 HTTP %s" % e.code, status=e.code, url=url,
-                    body=e.read().decode("utf-8", errors="replace"),
-                )
+                raise _http_error_response(e, url) from None
             except urllib.error.URLError as e:
                 raise CyRestError("无法连接 CyREST（%s）：%s" % (url, e.reason),
                                   url=url, kind="not_ready")

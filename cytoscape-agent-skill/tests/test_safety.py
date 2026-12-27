@@ -1137,7 +1137,24 @@ class TestRestJsonResponseContract(unittest.TestCase):
             def _response(self):
                 fixture.calls.append((self.command, self.path, self.headers.get("Accept")))
                 operation = self.path.split("?", 1)[0].rsplit("/", 1)[-1]
+                if operation in ("error-truncated", "error-chunked"):
+                    self.protocol_version = "HTTP/1.1"
+                    self.send_response(500 if operation == "error-truncated" else 404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                    if operation == "error-truncated":
+                        self.send_header("Content-Length", str(len(fixture.broken) + 1024))
+                        self.end_headers()
+                        self.wfile.write(fixture.broken)
+                    else:
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        self.wfile.write(b"100\r\n" + fixture.broken)
+                    self.wfile.flush()
+                    return
                 status, ctype, data = {
+                    "error-complete": (500, "application/json", b'{"error":"synthetic"}'),
                     "v1": (200, "application/json", b'{"allAppsStarted":true}'),
                     "version": (200, "application/json", b'{"cytoscapeVersion":"3.10.5"}'),
                     "broken": (200, "Application/JSON; charset=UTF-8", fixture.broken),
@@ -1154,6 +1171,12 @@ class TestRestJsonResponseContract(unittest.TestCase):
                     "finite": (200, "application/json", b'{"values":[1e308,-1e308,0.125,-0.0,7]}'),
                     "number-text": (200, "text/plain", b"NaN"),
                     "number-untyped": (200, None, b"1e309"),
+                    "lone-high": (200, "application/json", b'{"value":"\\ud800"}'),
+                    "lone-low-key": (200, "application/json", b'{"\\udfff":"value"}'),
+                    "lone-array": (200, "application/json", b'["\\udc00"]'),
+                    "emoji-pair": (200, "application/json", b'{"value":"\\ud83d\\ude00"}'),
+                    "escape-literal": (200, "application/json", b'{"value":"\\\\ud800"}'),
+                    "surrogate-text": (200, "text/plain", b'{"value":"\\ud800"}'),
                     "null": (200, "application/json", b"null"),
                     "empty": (200, "application/json", b""),
                     "no-content": (204, "application/json", b""),
@@ -1395,6 +1418,70 @@ class TestRestJsonResponseContract(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), self.binary)
             self.assertEqual(report["sha256"], hashlib.sha256(self.binary).hexdigest())
 
+    def test_unpaired_surrogate_responses_do_not_crash_cli(self):
+        for operation in ("lone-high", "lone-low-key", "lone-array"):
+            with self.subTest(operation=operation):
+                before = len(self.calls)
+                proc = self._run("rest", "GET", operation)
+                self.assertEqual(len(self.calls) - before, 1)
+                self._assert_remote_protocol_error(proc)
+
+    def test_paired_surrogate_and_literal_text_remain_compatible(self):
+        for operation, accept, expected in (
+            ("emoji-pair", None, {"value": "😀"}),
+            ("escape-literal", None, {"value": r"\ud800"}),
+            ("surrogate-text", "text/plain", r'{"value":"\ud800"}'),
+        ):
+            with self.subTest(operation=operation, accept=accept):
+                args = ["rest", "GET", operation]
+                if accept is not None:
+                    args.extend(["--accept", accept])
+                proc = self._run(*args)
+                self.assertEqual(proc.returncode, cyctl.EXIT_OK, proc.stdout + proc.stderr)
+                result = self._strict_stdout(proc)
+                self.assertEqual(result["result"], expected)
+
+        for raw, expected in (
+            (r'{"value":"\ud83d\ude00"}', {"value": "😀"}),
+            (r'{"value":"\\ud800"}', {"value": r"\ud800"}),
+            ('{"value":"😀"}', {"value": "😀"}),
+        ):
+            with self.subTest(raw=raw):
+                proc = self._run("rest", "POST", "never", "--body=" + raw)
+                self.assertEqual(proc.returncode, cyctl.EXIT_OK, proc.stdout + proc.stderr)
+                self.assertEqual(json.loads(self.post_bodies[-1]), expected)
+
+    def test_unpaired_surrogate_inputs_fail_before_any_http(self):
+        for raw in (r'{"value":"\ud800"}', r'{"\udfff":"value"}', r'["\udc00"]'):
+            with self.subTest(raw=raw):
+                before = len(self.calls)
+                proc = self._run("rest", "POST", "never", "--body=" + raw)
+                self.assertEqual(self.calls[before:], [])
+                self.assertEqual(proc.returncode, cyctl.EXIT_USAGE, proc.stdout + proc.stderr)
+                self.assertFalse(self._strict_stdout(proc)["ok"])
+
+        with tempfile.TemporaryDirectory() as td:
+            wf = Path(td) / "workflow.json"
+            wf.write_text(r'{"steps":[{"command":"synthetic never"},{"rest":'
+                          r'{"operation":"never","method":"POST","body":{"value":"\ud800"}}}]}',
+                          encoding="utf-8")
+            before = len(self.calls)
+            proc = self._run("run", str(wf))
+            self.assertEqual(self.calls[before:], [])
+            self.assertEqual(proc.returncode, cyctl.EXIT_USAGE, proc.stdout + proc.stderr)
+            self.assertFalse(self._strict_stdout(proc)["ok"])
+
+    def test_raw_surrogate_json_export_preserves_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "synthetic.json"
+            expected = b'{"value":"\\ud800"}'
+            proc = self._run("rest", "GET", "lone-high", "--accept",
+                             "application/json", "--out", str(dest))
+            self.assertEqual(proc.returncode, cyctl.EXIT_OK, proc.stdout + proc.stderr)
+            result = self._strict_stdout(proc)
+            self.assertEqual(dest.read_bytes(), expected)
+            self.assertEqual(result["sha256"], hashlib.sha256(expected).hexdigest())
+
     def _assert_invalid_workflow_is_preflight_only(self, workflow, field):
         with tempfile.TemporaryDirectory() as td:
             wf = Path(td) / "workflow.json"
@@ -1488,6 +1575,123 @@ class TestRestJsonResponseContract(unittest.TestCase):
             self.assertEqual(result["steps"], [])
             self.assertEqual([call[1] for call in self.calls[before:]],
                              ["/v1", "/v1/version"])
+
+    def test_invalid_manifest_destination_is_preflight_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf = root / "workflow.json"
+            wf.write_text(json.dumps({"steps": [{"command": "synthetic never"}]}),
+                          encoding="utf-8")
+            directory = root / "directory"
+            directory.mkdir()
+            inside = directory / "old.txt"
+            inside.write_bytes(b"previous directory content")
+            parent_file = root / "parent.txt"
+            parent_file.write_bytes(b"previous parent file")
+            for destination in (directory, parent_file / "manifest.json"):
+                with self.subTest(destination=destination):
+                    before = len(self.calls)
+                    proc = self._run("run", str(wf), "--out", str(destination))
+                    self.assertEqual(self.calls[before:], [],
+                                     "无效manifest输出路径不应先执行任何引擎请求")
+                    self.assertEqual(proc.returncode, cyctl.EXIT_USAGE,
+                                     proc.stdout + proc.stderr)
+                    self.assertFalse(self._strict_stdout(proc)["ok"])
+                    self.assertEqual(inside.read_bytes(), b"previous directory content")
+                    self.assertEqual(parent_file.read_bytes(), b"previous parent file")
+                    self.assertEqual(set(root.iterdir()), {wf, directory, parent_file})
+                    self.assertEqual(set(directory.iterdir()), {inside})
+
+    def test_valid_manifest_output_and_failed_workflow_report_remain_compatible(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf = root / "workflow.json"
+            destination = root / "manifest.json"
+            destination.write_bytes(b"previous valid manifest")
+            for step, code in (({"command": "synthetic never"}, cyctl.EXIT_OK),
+                               ({"rest": {"operation": "broken"}}, cyctl.EXIT_REMOTE)):
+                with self.subTest(step=step):
+                    wf.write_text(json.dumps({"steps": [step]}), encoding="utf-8")
+                    proc = self._run("run", str(wf), "--out", str(destination))
+                    self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                    result = self._strict_stdout(proc)
+                    self.assertEqual(result["ok"], code == cyctl.EXIT_OK)
+                    self.assertEqual(json.loads(destination.read_text(encoding="utf-8")),
+                                     result)
+                    self.assertEqual(set(root.iterdir()), {wf, destination})
+
+    def test_manifest_replace_failure_preserves_existing_report(self):
+        # 本地替换故障用 mock 注入；工作流请求仍实际经过 loopback HTTP。
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf = root / "workflow.json"
+            wf.write_text(json.dumps({"steps": [{"command": "synthetic never"}]}),
+                          encoding="utf-8")
+            destination = root / "manifest.json"
+            sentinel = b"previous valid manifest"
+            destination.write_bytes(sentinel)
+            out, err = _io.StringIO(), _io.StringIO()
+            before = len(self.calls)
+            with mock.patch.object(cyctl.os, "replace",
+                                   side_effect=OSError("synthetic replace failure")), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cyctl.main(["run", str(wf), "--out", str(destination),
+                                   "--base-url", "http://127.0.0.1:%d/v1" %
+                                   self.server.server_port])
+            self.assertEqual([call[:2] for call in self.calls[before:]],
+                             [("GET", "/v1"), ("GET", "/v1/version"),
+                              ("POST", "/v1/commands/synthetic/never")])
+            self.assertEqual(code, cyctl.EXIT_USAGE, out.getvalue() + err.getvalue())
+            report = json.loads(out.getvalue())
+            self.assertFalse(report["ok"])
+            self.assertTrue(report["workflow_ok"])
+            self.assertIn("manifest_output_error", report)
+            self.assertEqual(destination.read_bytes(), sentinel)
+            self.assertEqual(set(root.iterdir()), {wf, destination})
+
+    def test_incomplete_http_error_diagnostic_keeps_known_status(self):
+        for operation, status in (("error-truncated", 500), ("error-chunked", 404)):
+            for out in (False, True):
+                with self.subTest(operation=operation, out=out), \
+                        tempfile.TemporaryDirectory() as td:
+                    dest = Path(td) / "export.bin"
+                    sentinel = b"previous valid export"
+                    dest.write_bytes(sentinel)
+                    args = ["rest", "GET", operation]
+                    if out:
+                        args.extend(["--out", str(dest)])
+                    before = len(self.calls)
+                    proc = self._run(*args)
+                    self.assertEqual(len(self.calls) - before, 1)
+                    self.assertNotIn(self.marker, proc.stdout + proc.stderr)
+                    self.assertEqual(proc.returncode, cyctl.EXIT_REMOTE,
+                                     proc.stdout + proc.stderr)
+                    report = self._strict_stdout(proc)
+                    self.assertFalse(report["ok"])
+                    self.assertEqual(report["kind"], "remote")
+                    self.assertEqual(report["http_status"], status)
+                    self.assertIsNone(report["body"])
+                    self.assertEqual(dest.read_bytes(), sentinel)
+                    self.assertEqual(list(Path(td).iterdir()), [dest])
+
+    def test_complete_http_error_diagnostic_is_unchanged(self):
+        expected = '{"error":"synthetic"}'
+        for out in (False, True):
+            with self.subTest(out=out), tempfile.TemporaryDirectory() as td:
+                dest = Path(td) / "export.bin"
+                sentinel = b"previous valid export"
+                dest.write_bytes(sentinel)
+                args = ["rest", "GET", "error-complete"]
+                if out:
+                    args.extend(["--out", str(dest)])
+                proc = self._run(*args)
+                self.assertEqual(proc.returncode, cyctl.EXIT_REMOTE, proc.stdout + proc.stderr)
+                report = self._strict_stdout(proc)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["http_status"], 500)
+                self.assertEqual(report["body"], expected)
+                self.assertEqual(dest.read_bytes(), sentinel)
+                self.assertEqual(list(Path(td).iterdir()), [dest])
 
     def test_workflow_stops_before_next_step_on_protocol_error(self):
         with tempfile.TemporaryDirectory() as td:
