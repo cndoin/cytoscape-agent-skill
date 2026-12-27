@@ -22,9 +22,11 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import ssl
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,6 +35,9 @@ __all__ = [
     "DEFAULT_PORT",
     "DEFAULT_BASE_URL",
     "CyRestError",
+    "NonFiniteJsonNumber",
+    "InvalidJsonUnicode",
+    "parse_finite_json",
     "resolve_base_url",
     "split_command",
     "command_to_get",
@@ -271,11 +276,95 @@ def _encode_operation(operation):
     return urllib.parse.quote(op, safe=_OP_PATH_SAFE)
 
 
+def _is_json_media_type(value):
+    """识别明确的 JSON 媒体类型（含 charset 参数和结构化 +json 后缀）。"""
+    media = (value or "").split(";", 1)[0].strip().lower()
+    return media == "application/json" or ("/" in media and media.endswith("+json"))
+
+
+class NonFiniteJsonNumber(ValueError):
+    """JSON 非标准数值常量或本地浮点表示溢出。"""
+
+
+class InvalidJsonUnicode(ValueError):
+    """JSON 文本包含无法编码为 UTF-8 Unicode 标量的孤立代理码点。"""
+
+
+# 正常 JSON 无相关转义时无需遍历整个结果；误命中的字面反斜杠也不会被拒绝。
+_SURROGATE_SOURCE_RE = re.compile(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}|[\ud800-\udfff]")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _assert_unicode_scalars(value):
+    # 深度优先迭代，避免递归限制和一次复制整个大数组。
+    pending = [iter((value,))]
+    while pending:
+        try:
+            item = next(pending[-1])
+        except StopIteration:
+            pending.pop()
+            continue
+        if isinstance(item, str):
+            if _SURROGATE_RE.search(item):
+                raise InvalidJsonUnicode("未配对 Unicode 代理码点")
+        elif isinstance(item, list):
+            pending.append(iter(item))
+        elif isinstance(item, dict):
+            if any(_SURROGATE_RE.search(key) for key in item):
+                raise InvalidJsonUnicode("未配对 Unicode 代理码点")
+            pending.append(iter(item.values()))
+
+
+def parse_finite_json(raw):
+    """解析 JSON，拒绝非标准数值、浮点溢出及不可编码的孤立 Unicode 代理码点。"""
+    def reject_constant(_value):
+        # Python json.loads 默认接受 NaN / Infinity，但这些不是标准 JSON。
+        raise NonFiniteJsonNumber("非标准 JSON 数值常量")
+
+    def finite_float(value):
+        # 1e309 的 JSON 语法合法，但转成 Python float 会静默溢出为 Infinity，
+        # 再由 CLI 输出时就变成非法 JSON，且丢失远端数值。
+        number = float(value)
+        if not math.isfinite(number):
+            raise NonFiniteJsonNumber("超出有限浮点范围")
+        return number
+
+    result = json.loads(raw, parse_constant=reject_constant, parse_float=finite_float)
+    # JSON 语法允许孤立 surrogate 的转义，Python 也会解码出这种字符串，
+    # 但它不能通过 CLI 的 UTF-8 输出。只在可能出现时验证解析后的值/键。
+    if not isinstance(raw, str) or _SURROGATE_SOURCE_RE.search(raw):
+        _assert_unicode_scalars(result)
+    return result
+
+
+def _http_error_response(exc, url):
+    """保留已知 HTTP 失败状态；不完整的远端诊断正文不能遮掉原始错误。"""
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+        incomplete = False
+    except (OSError, http.client.HTTPException, ValueError):
+        # 错误响应本身也可能中途断开/超时，不能回显残片或改报内部错误。
+        raw = None
+        incomplete = True
+    finally:
+        try:
+            exc.close()
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+    message = "CyREST 返回 HTTP %s" % exc.code
+    if incomplete:
+        message += "（错误正文未完整接收）"
+    return CyRestError(message, status=exc.code, url=url, body=raw)
+
+
 def cyrest_request(method, url, *, params=None, body=None, timeout=120,
                    accept="application/json", verify_tls=True, use_proxy=False):
     """发起一次 CyREST HTTP 请求，返回 (parsed_result, raw_text, status)。
 
     - JSON 响应自动解析，非 JSON 原样返回字符串。
+    - 明确为 JSON 的非空响应（或缺少 Content-Type、仅请求 JSON 的响应）
+      必须是有效 UTF-8 / JSON；协议错误按远端失败处理，不回显响应正文。
+      无正文响应仍返回 None（例如 HTTP 204 或 HEAD）。
     - 4xx/5xx 抛 CyRestError（携带 url / status / body）。
     - HTTP 响应体里的业务错误（含 "error" 字段）也会被识别为失败，
       避免「HTTP 200 但命令实际失败」被当成成功 —— 这是静默失败的高发点。
@@ -298,13 +387,11 @@ def cyrest_request(method, url, *, params=None, body=None, timeout=120,
         req = urllib.request.Request(url, data=data, headers=headers,
                                      method=method.upper())
         with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            response_body = resp.read()
             status = resp.status
+            content_type = resp.headers.get("Content-Type")
     except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        raise CyRestError(
-            "CyREST 返回 HTTP %s" % e.code, status=e.code, url=url, body=raw,
-        )
+        raise _http_error_response(e, url) from None
     except urllib.error.URLError as e:
         raise CyRestError(
             "无法连接 CyREST（%s）：%s" % (url, e.reason), url=url, kind="not_ready",
@@ -321,10 +408,36 @@ def cyrest_request(method, url, *, params=None, body=None, timeout=120,
             "请求无法发出（%s）：%s" % (url, e), url=url, kind="usage",
         )
 
-    try:
-        parsed = json.loads(raw) if raw.strip() else None
-    except ValueError:
-        parsed = raw
+    # 明确的响应媒体类型优先；无媒体类型时才依据单一 JSON Accept。
+    # 非 JSON / 通配请求仍保留历史的文本兼容性（尤其 GET commands help）。
+    expects_json = _is_json_media_type(content_type) or (
+        not content_type and "," not in accept and _is_json_media_type(accept)
+    )
+    if expects_json and response_body:
+        try:
+            raw = response_body.decode("utf-8")
+        except UnicodeDecodeError:
+            # 不使用原异常或错误正文：响应可能含敏感网络/属性数据。
+            raise CyRestError("CyREST JSON 响应协议错误：正文不是有效 UTF-8",
+                              status=status, url=url) from None
+        try:
+            parsed = parse_finite_json(raw)
+        except NonFiniteJsonNumber:
+            raise CyRestError("CyREST JSON 响应协议错误：包含非标准数值或超出有限浮点范围",
+                              status=status, url=url) from None
+        except InvalidJsonUnicode:
+            raise CyRestError("CyREST JSON 响应协议错误：包含未配对 Unicode 代理码点",
+                              status=status, url=url) from None
+        except (ValueError, RecursionError):
+            raise CyRestError("CyREST JSON 响应协议错误：正文无法解析为 JSON",
+                              status=status, url=url) from None
+    else:
+        raw = response_body.decode("utf-8", errors="replace")
+        try:
+            # 非 JSON 文本中的 NaN 等字样仍是原文本，而不是非标准 JSON 数值。
+            parsed = parse_finite_json(raw) if raw.strip() else None
+        except ValueError:
+            parsed = raw
 
     # 业务层错误识别：官方在 200 响应里返回 {"errors":[...]} / {"error":"..."}
     if isinstance(parsed, dict):
@@ -436,8 +549,9 @@ def cyrest_download(operation, base_url, dest, *, method="GET", params=None,
     另外两点实现上的讲究：
       - ``accept`` 默认 ``*/*`` —— 与 JSON 端点不同，二进制端点对 Accept 很敏感，
         发 ``application/json`` 会让 ``.pdf`` / ``.svg`` 直接回 HTTP 406（实测）。
-      - 落盘用 ``.part`` + ``os.replace`` —— 中途失败不会留下半截文件被下游
-        当成完整产物；并且校验 Content-Length，防止截断被静默接受。
+      - 落盘用同目录、每次请求独占的临时文件 + ``os.replace``，并校验
+        Content-Length。不能共用固定的 ``dest.part``：并发时一个请求可能仍
+        持有另一个请求已发布文件的句柄，继续写入已宣称成功的产物。
     """
     danger = dangerous_operation(operation)
     if danger:
@@ -456,80 +570,93 @@ def cyrest_download(operation, base_url, dest, *, method="GET", params=None,
     if params:
         url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
 
-    dest = os.fspath(dest)
-    parent = os.path.dirname(os.path.abspath(dest))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = dest + ".part"
+    dest = os.path.abspath(os.fspath(dest))
+    parent = os.path.dirname(dest)
     opener = _DEFAULT_OPENER if (verify_tls and not use_proxy) else _build_opener(verify_tls, use_proxy)
 
     digest = hashlib.sha256()
     written = 0
+    tmp = None
+    status = None
     try:
-        req = urllib.request.Request(url, data=data, headers=headers,
-                                     method=method.upper())
-        with opener.open(req, timeout=timeout) as resp:
-            status = resp.status
-            ctype = resp.headers.get("Content-Type")
-            declared = resp.headers.get("Content-Length")
-            with open(tmp, "wb") as fh:
-                while True:
-                    chunk = resp.read(1 << 16)
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    digest.update(chunk)
-                    written += len(chunk)
-    except urllib.error.HTTPError as e:
-        _unlink_quiet(tmp)
-        raise CyRestError(
-            "CyREST 返回 HTTP %s" % e.code, status=e.code, url=url,
-            body=e.read().decode("utf-8", errors="replace"),
-        )
-    except urllib.error.URLError as e:
-        _unlink_quiet(tmp)
-        raise CyRestError("无法连接 CyREST（%s）：%s" % (url, e.reason),
-                          url=url, kind="not_ready")
+        os.makedirs(parent, exist_ok=True)
+        # 新文件与目标同目录，既保证 os.replace 不跨文件系统，也避免并发
+        # 请求共用固定 .part。Windows 上替换前必须关闭文件句柄。
+        with tempfile.NamedTemporaryFile(mode="wb", dir=parent, prefix=".cyrest-",
+                                         suffix=".part", delete=False) as fh:
+            tmp = fh.name
+            try:
+                req = urllib.request.Request(url, data=data, headers=headers,
+                                             method=method.upper())
+                with opener.open(req, timeout=timeout) as resp:
+                    status = resp.status
+                    ctype = resp.headers.get("Content-Type")
+                    declared = resp.headers.get("Content-Length")
+                    while True:
+                        chunk = resp.read(1 << 16)
+                        if not chunk:
+                            break
+                        try:
+                            fh.write(chunk)
+                        except OSError as e:
+                            raise CyRestError("无法写入导出文件（%s）：%s" % (dest, e),
+                                              status=status, url=url, kind="usage") from e
+                        digest.update(chunk)
+                        written += len(chunk)
+            except urllib.error.HTTPError as e:
+                raise _http_error_response(e, url) from None
+            except urllib.error.URLError as e:
+                raise CyRestError("无法连接 CyREST（%s）：%s" % (url, e.reason),
+                                  url=url, kind="not_ready")
+            except OSError as e:
+                raise CyRestError("无法连接 CyREST（%s）：%s" % (url, e),
+                                  url=url, kind="not_ready")
+            except http.client.IncompleteRead as e:
+                # chunked 响应提前结束属于远端响应不完整，不是调用方用法错误。
+                raise CyRestError("响应体不完整（%s）：%s" % (url, e),
+                                  status=status, url=url) from e
+            except (ValueError, http.client.HTTPException) as e:
+                raise CyRestError("请求无法发出（%s）：%s" % (url, e),
+                                  url=url, kind="usage")
+
+        if declared is not None:
+            try:
+                expect = int(declared)
+            except (TypeError, ValueError):
+                expect = None
+            if expect is not None and expect != written:
+                raise CyRestError(
+                    "响应体长度不符：声明 %d 字节，实收 %d 字节" % (expect, written),
+                    status=status, url=url,
+                )
+
+        # CyREST 有「HTTP 200 + JSON 错误信封」的回应方式。二进制通道拿不到
+        # cyrest_request 那层业务错误判定，这里补一次：引擎回的是 JSON 又带 errors，
+        # 就不能把那张错误页当成功产物留下来。
+        if written and (ctype or "").lower().startswith("application/json") \
+                and written <= _JSON_SNIFF_LIMIT:
+            try:
+                with open(tmp, "rb") as fh:
+                    payload = json.loads(fh.read().decode("utf-8", errors="replace"))
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                for key in ("errors", "error"):
+                    if payload.get(key):
+                        raise CyRestError(
+                            "Cytoscape 业务错误: %s" % json.dumps(
+                                payload[key], ensure_ascii=False)[:400],
+                            status=status, url=url, body=json.dumps(payload)[:4000],
+                        )
+
+        os.replace(tmp, dest)
+        tmp = None                       # 所有权转到目标文件；不再清理该路径
+        return {"path": dest, "size": written,
+                "sha256": digest.hexdigest(), "content_type": ctype, "status": status}
     except OSError as e:
-        _unlink_quiet(tmp)
-        raise CyRestError("无法连接 CyREST（%s）：%s" % (url, e),
-                          url=url, kind="not_ready")
-    except (ValueError, http.client.HTTPException) as e:
-        _unlink_quiet(tmp)
-        raise CyRestError("请求无法发出（%s）：%s" % (url, e), url=url, kind="usage")
-
-    if declared is not None:
-        try:
-            expect = int(declared)
-        except (TypeError, ValueError):
-            expect = None
-        if expect is not None and expect != written:
+        # 创建、关闭、检查或替换本地文件失败时给出可处理的用法错误。
+        raise CyRestError("无法保存导出文件（%s）：%s" % (dest, e),
+                          status=status, url=url, kind="usage") from e
+    finally:
+        if tmp is not None:
             _unlink_quiet(tmp)
-            raise CyRestError(
-                "响应体长度不符：声明 %d 字节，实收 %d 字节" % (expect, written),
-                status=status, url=url,
-            )
-
-    # CyREST 有「HTTP 200 + JSON 错误信封」的回应方式。二进制通道拿不到
-    # cyrest_request 那层业务错误判定，这里补一次：引擎回的是 JSON 又带 errors，
-    # 就不能把那张错误页当成功产物留下来。
-    if written and (ctype or "").lower().startswith("application/json") \
-            and written <= _JSON_SNIFF_LIMIT:
-        try:
-            with open(tmp, "rb") as fh:
-                payload = json.loads(fh.read().decode("utf-8", errors="replace"))
-        except (OSError, ValueError):
-            payload = None
-        if isinstance(payload, dict):
-            for key in ("errors", "error"):
-                if payload.get(key):
-                    _unlink_quiet(tmp)
-                    raise CyRestError(
-                        "Cytoscape 业务错误: %s" % json.dumps(
-                            payload[key], ensure_ascii=False)[:400],
-                        status=status, url=url, body=json.dumps(payload)[:4000],
-                    )
-
-    os.replace(tmp, dest)
-    return {"path": os.path.abspath(dest), "size": written,
-            "sha256": digest.hexdigest(), "content_type": ctype, "status": status}

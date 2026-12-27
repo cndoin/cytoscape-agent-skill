@@ -14,6 +14,7 @@ cyctl —— Cytoscape 引擎的确定性驱动层 / Agent Skill 执行器。
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import traceback
 import time
 import urllib.parse
@@ -1121,15 +1123,18 @@ def cmd_do_rest(args):
     body = None
     if args.body:
         try:
-            body = json.loads(args.body)
+            body = cyrest.parse_finite_json(args.body)
+        except cyrest.NonFiniteJsonNumber:
+            fail(EXIT_USAGE, "--body 包含非标准数值或超出有限浮点范围")
+        except cyrest.InvalidJsonUnicode:
+            fail(EXIT_USAGE, "--body 包含未配对 Unicode 代理码点")
         except ValueError as exc:
             fail(EXIT_USAGE, "--body 不是合法 JSON: %s" % exc)
     if args.out:
         # 二进制/大文件走字节通道，见 cyrest.cyrest_download 的说明。
-        # 这里只在用户**没有显式指定** --accept 时才放开为 */*：
-        # `application/json` 是 argparse 的默认值，而二进制端点对 Accept 敏感
-        # （.pdf / .svg 发 json 会 406，实测），不能让它挡住导出。
-        accept = "*/*" if args.accept == "application/json" else args.accept
+        # 只在用户没有指定 --accept 时放开为 */*，避免二进制端点的 406。
+        # 显式 application/json 也是有效选择（如导出 JSON），不可被改写。
+        accept = "*/*" if args.accept is None else args.accept
         try:
             info = cyrest.cyrest_download(
                 args.operation, base, args.out, method=args.method,
@@ -1147,7 +1152,8 @@ def cmd_do_rest(args):
     try:
         result, raw, status = cyrest.call_operation(
             args.operation, base, method=args.method, params=params or None,
-            body=body, timeout=args.timeout, accept=args.accept)
+            body=body, timeout=args.timeout,
+            accept="application/json" if args.accept is None else args.accept)
     except cyrest.CyRestError as exc:
         emit({"ok": False, "operation": args.operation, **exc.to_dict()})
         return _exit_for(exc)
@@ -1170,6 +1176,94 @@ def _hash_inputs(paths):
     return out
 
 
+def _validate_workflow_shape(wf):
+    """在访问引擎前检查完整工作流的结构，而非边执行边发现类型错误。
+
+    只检查本工具已定义的字段形状；未知注释/扩展字段仍可保留。
+    不猜测引擎命令和参数是否存在，远端语义仍由原有执行流程确认。
+    """
+    if not isinstance(wf, dict):
+        raise ValueError("工作流顶层必须是 JSON 对象")
+    if not isinstance(wf.get("steps"), list):
+        raise ValueError("工作流必须显式提供 steps 数组（允许空数组）")
+
+    inputs = wf.get("inputs")
+    if inputs is not None:
+        if not isinstance(inputs, list):
+            raise ValueError("inputs 必须是路径字符串数组或 null")
+        for idx, path in enumerate(inputs):
+            if not isinstance(path, str):
+                raise ValueError("inputs[%d] 必须是路径字符串" % idx)
+
+    for idx, step in enumerate(wf["steps"]):
+        field = "steps[%d]" % idx
+        if not isinstance(step, dict):
+            raise ValueError("%s 必须是 JSON 对象" % field)
+        has_command, has_rest = "command" in step, "rest" in step
+        if has_command == has_rest:
+            raise ValueError("%s 必须且只能含一个 command 或 rest" % field)
+
+        if has_command:
+            command = step["command"]
+            if not isinstance(command, str) or not command.strip():
+                raise ValueError("%s.command 必须是非空字符串" % field)
+            continue
+
+        spec = step["rest"]
+        field += ".rest"
+        if not isinstance(spec, dict):
+            raise ValueError("%s 必须是 JSON 对象" % field)
+        if not isinstance(spec.get("operation"), str):
+            # 空字符串是有意义的：call_operation 用它请求 CyREST 根端点。
+            raise ValueError("%s.operation 必须是字符串" % field)
+        method = spec.get("method", "GET")
+        if not isinstance(method, str) or not method.strip():
+            raise ValueError("%s.method 必须是非空字符串" % field)
+        params = spec.get("params")
+        if params is not None and not isinstance(params, dict):
+            raise ValueError("%s.params 必须是 JSON 对象或 null" % field)
+        if "accept" in spec and not isinstance(spec["accept"], str):
+            raise ValueError("%s.accept 必须是字符串" % field)
+        out = spec.get("out")
+        if out is not None and not isinstance(out, str):
+            raise ValueError("%s.out 必须是路径字符串或 null" % field)
+        # body 可以是任意合法 JSON 值，不按端点 schema 猜测。
+
+
+@contextlib.contextmanager
+def _manifest_target(path):
+    """在执行工作流前预检溯源清单输出，并保留同目录私有临时文件。"""
+    if not path:
+        yield None
+        return
+
+    tmp = None
+    try:
+        try:
+            # 解析已有符号链接，保持原 write_text 写入链接目标的语义。
+            outp = Path(path).resolve()
+            if outp.exists():
+                if not outp.is_file():
+                    raise ValueError("输出目标必须是普通文件")
+                # 只检查已有文件能否写入，不截断、不创建、不修改正文。
+                fd = os.open(outp, os.O_WRONLY)
+                os.close(fd)
+            outp.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=outp.parent, prefix=".cyctl-manifest-",
+                                             suffix=".part", delete=False) as fh:
+                tmp = Path(fh.name)
+        except (OSError, ValueError, RuntimeError) as exc:
+            fail(EXIT_USAGE, "溯源清单输出路径无效或不可写: %s" % exc)
+
+        yield outp, tmp
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def cmd_run(args):
     """按工作流文件执行，产出可复现的溯源清单。
 
@@ -1187,9 +1281,23 @@ def cmd_run(args):
     if not wf_path.exists():
         fail(EXIT_USAGE, "工作流文件不存在: %s" % wf_path)
     try:
-        wf = json.loads(wf_path.read_text(encoding="utf-8"))
+        wf = cyrest.parse_finite_json(wf_path.read_text(encoding="utf-8"))
+    except cyrest.NonFiniteJsonNumber:
+        fail(EXIT_USAGE, "工作流包含非标准数值或超出有限浮点范围")
+    except cyrest.InvalidJsonUnicode:
+        fail(EXIT_USAGE, "工作流包含未配对 Unicode 代理码点")
     except ValueError as exc:
         fail(EXIT_USAGE, "工作流文件不是合法 JSON: %s" % exc)
+    try:
+        _validate_workflow_shape(wf)
+    except ValueError as exc:
+        fail(EXIT_USAGE, "工作流结构无效: %s" % exc)
+
+    with _manifest_target(args.out) as target:
+        return _execute_workflow(args, wf, wf_path, target)
+
+
+def _execute_workflow(args, wf, wf_path, target):
     base = cyrest.resolve_base_url(args.base_url, args.port)
 
     # 工作流里的相对路径一律相对**工作流文件所在目录**解析，而不是进程 cwd。
@@ -1235,7 +1343,7 @@ def cmd_run(args):
         "ok": True,
     }
 
-    for idx, step in enumerate(wf.get("steps", [])):
+    for idx, step in enumerate(wf["steps"]):
         entry = {"index": idx}
         try:
             if "command" in step:
@@ -1302,10 +1410,20 @@ def cmd_run(args):
 
     manifest["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
-    if args.out:
-        outp = Path(args.out)
-        outp.parent.mkdir(parents=True, exist_ok=True)
-        outp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    if target is not None:
+        outp, tmp = target
+        try:
+            tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            os.replace(tmp, outp)
+        except OSError as exc:
+            # 运行期间磁盘/权限也可能变化；不把已执行步骤伪装成未执行。
+            # 仍在 stdout 返回执行记录，原有清单不应被半份新清单破坏。
+            manifest["workflow_ok"] = manifest["ok"]
+            manifest["ok"] = False
+            manifest["manifest_output_error"] = "无法保存溯源清单: %s" % exc
+            emit(manifest)
+            return EXIT_USAGE
         log("溯源清单已写入 %s" % outp)
 
     emit(manifest)
@@ -1901,7 +2019,7 @@ def build_parser():
     sp.add_argument("operation", help="如 networks / styles/Directed")
     sp.add_argument("--param", action="append", help="query 参数 k=v，可重复")
     sp.add_argument("--body", default=None, help="JSON 请求体")
-    sp.add_argument("--accept", default="application/json",
+    sp.add_argument("--accept", default=None,
                     help="Accept 头。help 类端点（commands / commands/{ns}）"
                          "只接受 text/plain，发默认的 json 会得到 HTTP 406")
     sp.add_argument("--out", default=None,
