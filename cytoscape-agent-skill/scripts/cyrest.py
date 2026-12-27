@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import ssl
@@ -34,6 +35,8 @@ __all__ = [
     "DEFAULT_PORT",
     "DEFAULT_BASE_URL",
     "CyRestError",
+    "NonFiniteJsonNumber",
+    "parse_finite_json",
     "resolve_base_url",
     "split_command",
     "command_to_get",
@@ -278,6 +281,27 @@ def _is_json_media_type(value):
     return media == "application/json" or ("/" in media and media.endswith("+json"))
 
 
+class NonFiniteJsonNumber(ValueError):
+    """JSON 非标准数值常量或本地浮点表示溢出。"""
+
+
+def parse_finite_json(raw):
+    """解析 JSON，拒绝非标准数值常量及有限浮点表示溢出。"""
+    def reject_constant(_value):
+        # Python json.loads 默认接受 NaN / Infinity，但这些不是标准 JSON。
+        raise NonFiniteJsonNumber("非标准 JSON 数值常量")
+
+    def finite_float(value):
+        # 1e309 的 JSON 语法合法，但转成 Python float 会静默溢出为 Infinity，
+        # 再由 CLI 输出时就变成非法 JSON，且丢失远端数值。
+        number = float(value)
+        if not math.isfinite(number):
+            raise NonFiniteJsonNumber("超出有限浮点范围")
+        return number
+
+    return json.loads(raw, parse_constant=reject_constant, parse_float=finite_float)
+
+
 def cyrest_request(method, url, *, params=None, body=None, timeout=120,
                    accept="application/json", verify_tls=True, use_proxy=False):
     """发起一次 CyREST HTTP 请求，返回 (parsed_result, raw_text, status)。
@@ -345,14 +369,18 @@ def cyrest_request(method, url, *, params=None, body=None, timeout=120,
             raise CyRestError("CyREST JSON 响应协议错误：正文不是有效 UTF-8",
                               status=status, url=url) from None
         try:
-            parsed = json.loads(raw)
+            parsed = parse_finite_json(raw)
+        except NonFiniteJsonNumber:
+            raise CyRestError("CyREST JSON 响应协议错误：包含非标准数值或超出有限浮点范围",
+                              status=status, url=url) from None
         except (ValueError, RecursionError):
             raise CyRestError("CyREST JSON 响应协议错误：正文无法解析为 JSON",
                               status=status, url=url) from None
     else:
         raw = response_body.decode("utf-8", errors="replace")
         try:
-            parsed = json.loads(raw) if raw.strip() else None
+            # 非 JSON 文本中的 NaN 等字样仍是原文本，而不是非标准 JSON 数值。
+            parsed = parse_finite_json(raw) if raw.strip() else None
         except ValueError:
             parsed = raw
 

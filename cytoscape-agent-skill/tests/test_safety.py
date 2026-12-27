@@ -1131,11 +1131,12 @@ class TestRestJsonResponseContract(unittest.TestCase):
 
         fixture = self
         self.calls = []
+        self.post_bodies = []
 
         class H(http.server.BaseHTTPRequestHandler):
             def _response(self):
                 fixture.calls.append((self.command, self.path, self.headers.get("Accept")))
-                operation = self.path.rsplit("/", 1)[-1]
+                operation = self.path.split("?", 1)[0].rsplit("/", 1)[-1]
                 status, ctype, data = {
                     "v1": (200, "application/json", b'{"allAppsStarted":true}'),
                     "version": (200, "application/json", b'{"cytoscapeVersion":"3.10.5"}'),
@@ -1148,6 +1149,11 @@ class TestRestJsonResponseContract(unittest.TestCase):
                     "untyped-text": (200, None, fixture.plain),
                     "valid": (200, "application/json", '{"label":"合成"}'.encode("utf-8")),
                     "scalar": (200, "application/json", b"false"),
+                    "nonfinite": (200, "application/json", b'{"values":[NaN,Infinity,-Infinity]}'),
+                    "overflow": (200, "application/json", b'{"values":[1e309,-1e309]}'),
+                    "finite": (200, "application/json", b'{"values":[1e308,-1e308,0.125,-0.0,7]}'),
+                    "number-text": (200, "text/plain", b"NaN"),
+                    "number-untyped": (200, None, b"1e309"),
                     "null": (200, "application/json", b"null"),
                     "empty": (200, "application/json", b""),
                     "no-content": (204, "application/json", b""),
@@ -1169,7 +1175,8 @@ class TestRestJsonResponseContract(unittest.TestCase):
                 self._response()
 
             def do_POST(self):                       # noqa: N802
-                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                fixture.post_bodies.append(
+                    self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 self._response()
 
             def log_message(self, *args):
@@ -1252,6 +1259,235 @@ class TestRestJsonResponseContract(unittest.TestCase):
         self.assertEqual(self.calls, [("POST", "/v1/commands/synthetic/broken",
                                        "application/json")])
         self._assert_remote_protocol_error(proc)
+
+    def _strict_stdout(self, proc):
+        def reject_constant(value):
+            raise ValueError("stdout 含非标准 JSON 常量: %s" % value)
+
+        return json.loads(proc.stdout, parse_constant=reject_constant)
+
+    def test_nonfinite_json_numbers_cannot_produce_invalid_stdout(self):
+        for operation in ("nonfinite", "overflow"):
+            with self.subTest(operation=operation):
+                before = len(self.calls)
+                proc = self._run("rest", "GET", operation)
+                self.assertEqual(len(self.calls) - before, 1)
+                # 先验证 stdout 本身遵守标准 JSON，而非 Python 的宽松解析。
+                self._strict_stdout(proc)
+                self._assert_remote_protocol_error(proc)
+
+    def test_finite_json_and_numeric_plain_text_remain_compatible(self):
+        for operation, accept, expected in (
+            ("finite", "application/json", {"values": [1e308, -1e308, 0.125, -0.0, 7]}),
+            ("number-text", "text/plain", "NaN"),
+            ("number-untyped", "text/plain", "1e309"),
+        ):
+            with self.subTest(operation=operation, accept=accept):
+                proc = self._run("rest", "GET", operation, "--accept", accept)
+                self.assertEqual(proc.returncode, cyctl.EXIT_OK, proc.stdout + proc.stderr)
+                result = self._strict_stdout(proc)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["result"], expected)
+
+    def test_raw_nonfinite_json_export_preserves_requested_bytes(self):
+        # --out 是原始字节通道：不能因为文本解析规则变化而偷偷重写产物。
+        expected = b'{"values":[NaN,Infinity,-Infinity]}'
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "synthetic.json"
+            proc = self._run("rest", "GET", "nonfinite", "--accept",
+                             "application/json", "--out", str(dest))
+            self.assertEqual(proc.returncode, cyctl.EXIT_OK, proc.stdout + proc.stderr)
+            result = self._strict_stdout(proc)
+            self.assertTrue(result["ok"])
+            self.assertEqual(dest.read_bytes(), expected)
+            self.assertEqual(result["sha256"], hashlib.sha256(expected).hexdigest())
+
+    def test_workflow_stops_on_out_of_range_response_number(self):
+        with tempfile.TemporaryDirectory() as td:
+            wf = Path(td) / "workflow.json"
+            wf.write_text(json.dumps({"steps": [
+                {"rest": {"operation": "overflow"}},
+                {"rest": {"operation": "never"}},
+            ]}), encoding="utf-8")
+            proc = self._run("run", str(wf))
+            result = self._strict_stdout(proc)
+            self.assertEqual(proc.returncode, cyctl.EXIT_REMOTE, proc.stdout + proc.stderr)
+            self.assertFalse(result["ok"])
+            self.assertEqual(len(result["steps"]), 1)
+            self.assertFalse(result["steps"][0]["ok"])
+            self.assertEqual([call[1] for call in self.calls],
+                             ["/v1", "/v1/version", "/v1/overflow"])
+
+    def _assert_input_number_rejected(self, proc, before):
+        self.assertEqual(self.calls[before:], [], "无效输入不得发出任何远端请求")
+        self.assertEqual(proc.returncode, cyctl.EXIT_USAGE, proc.stdout + proc.stderr)
+        result = self._strict_stdout(proc)
+        self.assertFalse(result["ok"])
+        self.assertIn("数值", result["error"])
+
+    def test_cli_body_nonfinite_numbers_are_rejected_before_http(self):
+        for body in ("NaN", "Infinity", "-Infinity", "1e309", '{"nested":[-1e309]}'):
+            with self.subTest(body=body):
+                before = len(self.calls)
+                proc = self._run("rest", "POST", "never", "--body=" + body)
+                self._assert_input_number_rejected(proc, before)
+
+    def test_invalid_number_body_cannot_replace_existing_export(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "saved.bin"
+            sentinel = b"previous valid export"
+            dest.write_bytes(sentinel)
+            before = len(self.calls)
+            proc = self._run("rest", "POST", "binary", '--body={"value":NaN}',
+                             "--out", str(dest))
+            self._assert_input_number_rejected(proc, before)
+            self.assertEqual(dest.read_bytes(), sentinel)
+            self.assertEqual(list(Path(td).iterdir()), [dest])
+
+    def test_workflow_nonfinite_numbers_are_rejected_before_any_http(self):
+        for number in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as td:
+                wf = Path(td) / "workflow.json"
+                # 第一段是模拟可修改远端的 POST，第二段 body 内含非法/不可表示数值。
+                wf.write_text('{"steps":[{"command":"synthetic never"},'
+                              '{"rest":{"operation":"never","method":"POST",'
+                              '"body":{"value":' + number + '}}}]}', encoding="utf-8")
+                before = len(self.calls)
+                proc = self._run("run", str(wf))
+                self._assert_input_number_rejected(proc, before)
+        with tempfile.TemporaryDirectory() as td:
+            # 顶层元数据同样属于 JSON（不能只把 body 当作输入校验范围）。
+            wf = Path(td) / "workflow.json"
+            wf.write_text('{"name":NaN,"steps":[{"command":"synthetic never"}]}',
+                          encoding="utf-8")
+            before = len(self.calls)
+            proc = self._run("run", str(wf))
+            self._assert_input_number_rejected(proc, before)
+
+    def test_finite_body_and_json_string_compatibility(self):
+        for body, expected in (
+            ("null", None),
+            ("false", False),
+            ("0", 0),
+            ('"NaN"', "NaN"),
+            ('"1e309"', "1e309"),
+            ("[1,2]", [1, 2]),
+            ('{"value":1e308,"label":"Infinity"}', {"value": 1e308, "label": "Infinity"}),
+            ("", None),                    # 显式空 --body 仍等于省略请求体
+        ):
+            with self.subTest(body=body):
+                before = len(self.calls)
+                proc = self._run("rest", "POST", "never", "--body=" + body)
+                self.assertEqual(proc.returncode, cyctl.EXIT_OK, proc.stdout + proc.stderr)
+                self.assertTrue(self._strict_stdout(proc)["ok"])
+                self.assertEqual(self.calls[before:], [
+                    ("POST", "/v1/never", "application/json")])
+                received = self.post_bodies[-1]
+                self.assertEqual(json.loads(received) if received else None, expected)
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "synthetic.bin"
+            proc = self._run("rest", "POST", "binary", "--body=[1e308]", "--out",
+                             str(dest), "--accept", "application/octet-stream")
+            self.assertEqual(proc.returncode, cyctl.EXIT_OK, proc.stdout + proc.stderr)
+            report = self._strict_stdout(proc)
+            self.assertEqual(json.loads(self.post_bodies[-1]), [1e308])
+            self.assertEqual(dest.read_bytes(), self.binary)
+            self.assertEqual(report["sha256"], hashlib.sha256(self.binary).hexdigest())
+
+    def _assert_invalid_workflow_is_preflight_only(self, workflow, field):
+        with tempfile.TemporaryDirectory() as td:
+            wf = Path(td) / "workflow.json"
+            wf.write_text(json.dumps(workflow), encoding="utf-8")
+            before = len(self.calls)
+            proc = self._run("run", str(wf))
+            self.assertEqual(self.calls[before:], [], "结构无效的工作流不应访问引擎")
+            self.assertEqual(proc.returncode, cyctl.EXIT_USAGE, proc.stdout + proc.stderr)
+            result = self._strict_stdout(proc)
+            self.assertFalse(result["ok"])
+            self.assertIn(field, result["error"])
+
+    def test_workflow_preflight_rejects_invalid_root_and_required_steps(self):
+        for workflow, field in (
+            ([], "JSON"),
+            (None, "JSON"),
+            ("synthetic", "JSON"),
+            (7, "JSON"),
+            ({"name": "missing steps"}, "steps"),
+            ({"steps": None}, "steps"),
+            ({"steps": {}}, "steps"),
+            ({"steps": "not steps"}, "steps"),
+            ({"steps": [], "inputs": "xy"}, "inputs"),
+            ({"steps": [], "inputs": [7]}, "inputs"),
+        ):
+            with self.subTest(workflow=workflow):
+                self._assert_invalid_workflow_is_preflight_only(workflow, field)
+
+    def test_workflow_preflight_rejects_malformed_later_step_before_any_request(self):
+        # 第一条是能成功并产生远端副作用的 POST（此处仅合成服务）。
+        first = {"command": "synthetic never"}
+        for step, field in (
+            (None, "steps[1]"),
+            ("synthetic", "steps[1]"),
+            ({}, "steps[1]"),
+            ({"command": "synthetic never", "rest": {"operation": "never"}}, "steps[1]"),
+            ({"command": 7}, "steps[1].command"),
+            ({"command": "  "}, "steps[1].command"),
+            ({"rest": []}, "steps[1].rest"),
+            ({"rest": {}}, "steps[1].rest.operation"),
+            ({"rest": {"operation": 7}}, "steps[1].rest.operation"),
+            ({"rest": {"operation": "never", "method": None}}, "steps[1].rest.method"),
+            ({"rest": {"operation": "never", "params": "q=v"}}, "steps[1].rest.params"),
+            ({"rest": {"operation": "never", "params": [["q"]]}}, "steps[1].rest.params"),
+            ({"rest": {"operation": "never", "params": [["q", "v"]]}}, "steps[1].rest.params"),
+            ({"rest": {"operation": "never", "accept": []}}, "steps[1].rest.accept"),
+            ({"rest": {"operation": "never", "out": 7}}, "steps[1].rest.out"),
+        ):
+            with self.subTest(step=step):
+                self._assert_invalid_workflow_is_preflight_only(
+                    {"steps": [first, step]}, field)
+
+    def test_workflow_preflight_preserves_valid_legacy_shapes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "synthetic.txt").write_bytes(b"synthetic input")
+            wf = root / "workflow.json"
+            workflow = {"name": "synthetic", "_comment": ["extension metadata"],
+                        "inputs": ["synthetic.txt"], "steps": [
+                {"_note": "typed command", "command": 'synthetic never input="{input}"'},
+                {"rest": {"operation": "", "params": {"q": "v"}, "out": ""}},
+                {"rest": {"operation": "never", "method": "POST", "body": [1, 2]}},
+                {"rest": {"operation": "binary", "out": "export.bin",
+                          "accept": "application/octet-stream"}},
+            ]}
+            wf.write_text(json.dumps(workflow), encoding="utf-8")
+            proc = self._run("run", str(wf))
+            self.assertEqual(proc.returncode, cyctl.EXIT_OK, proc.stdout + proc.stderr)
+            result = self._strict_stdout(proc)
+            self.assertTrue(result["ok"])
+            self.assertEqual(len(result["steps"]), 4)
+            self.assertEqual(result["inputs"][0]["sha256"],
+                             hashlib.sha256(b"synthetic input").hexdigest())
+            self.assertEqual(result["steps"][0]["request"]["body"]["input"],
+                             str((root / "synthetic.txt").resolve()))
+            self.assertEqual((root / "export.bin").read_bytes(), self.binary)
+            self.assertEqual(result["steps"][-1]["result"]["sha256"],
+                             hashlib.sha256(self.binary).hexdigest())
+            self.assertEqual([call[:2] for call in self.calls],
+                             [("GET", "/v1"), ("GET", "/v1/version"),
+                              ("POST", "/v1/commands/synthetic/never"),
+                              ("GET", "/v1?q=v"), ("POST", "/v1/never"),
+                              ("GET", "/v1/binary")])
+            # 显式空 steps 与漏写 steps 不同；保持原有合法空工作流行为。
+            before = len(self.calls)
+            wf.write_text(json.dumps({"inputs": None, "steps": []}), encoding="utf-8")
+            proc = self._run("run", str(wf))
+            self.assertEqual(proc.returncode, cyctl.EXIT_OK, proc.stdout + proc.stderr)
+            result = self._strict_stdout(proc)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["steps"], [])
+            self.assertEqual([call[1] for call in self.calls[before:]],
+                             ["/v1", "/v1/version"])
 
     def test_workflow_stops_before_next_step_on_protocol_error(self):
         with tempfile.TemporaryDirectory() as td:

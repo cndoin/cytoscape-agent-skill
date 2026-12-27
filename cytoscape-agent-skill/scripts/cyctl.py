@@ -1121,7 +1121,9 @@ def cmd_do_rest(args):
     body = None
     if args.body:
         try:
-            body = json.loads(args.body)
+            body = cyrest.parse_finite_json(args.body)
+        except cyrest.NonFiniteJsonNumber:
+            fail(EXIT_USAGE, "--body 包含非标准数值或超出有限浮点范围")
         except ValueError as exc:
             fail(EXIT_USAGE, "--body 不是合法 JSON: %s" % exc)
     if args.out:
@@ -1170,6 +1172,60 @@ def _hash_inputs(paths):
     return out
 
 
+def _validate_workflow_shape(wf):
+    """在访问引擎前检查完整工作流的结构，而非边执行边发现类型错误。
+
+    只检查本工具已定义的字段形状；未知注释/扩展字段仍可保留。
+    不猜测引擎命令和参数是否存在，远端语义仍由原有执行流程确认。
+    """
+    if not isinstance(wf, dict):
+        raise ValueError("工作流顶层必须是 JSON 对象")
+    if not isinstance(wf.get("steps"), list):
+        raise ValueError("工作流必须显式提供 steps 数组（允许空数组）")
+
+    inputs = wf.get("inputs")
+    if inputs is not None:
+        if not isinstance(inputs, list):
+            raise ValueError("inputs 必须是路径字符串数组或 null")
+        for idx, path in enumerate(inputs):
+            if not isinstance(path, str):
+                raise ValueError("inputs[%d] 必须是路径字符串" % idx)
+
+    for idx, step in enumerate(wf["steps"]):
+        field = "steps[%d]" % idx
+        if not isinstance(step, dict):
+            raise ValueError("%s 必须是 JSON 对象" % field)
+        has_command, has_rest = "command" in step, "rest" in step
+        if has_command == has_rest:
+            raise ValueError("%s 必须且只能含一个 command 或 rest" % field)
+
+        if has_command:
+            command = step["command"]
+            if not isinstance(command, str) or not command.strip():
+                raise ValueError("%s.command 必须是非空字符串" % field)
+            continue
+
+        spec = step["rest"]
+        field += ".rest"
+        if not isinstance(spec, dict):
+            raise ValueError("%s 必须是 JSON 对象" % field)
+        if not isinstance(spec.get("operation"), str):
+            # 空字符串是有意义的：call_operation 用它请求 CyREST 根端点。
+            raise ValueError("%s.operation 必须是字符串" % field)
+        method = spec.get("method", "GET")
+        if not isinstance(method, str) or not method.strip():
+            raise ValueError("%s.method 必须是非空字符串" % field)
+        params = spec.get("params")
+        if params is not None and not isinstance(params, dict):
+            raise ValueError("%s.params 必须是 JSON 对象或 null" % field)
+        if "accept" in spec and not isinstance(spec["accept"], str):
+            raise ValueError("%s.accept 必须是字符串" % field)
+        out = spec.get("out")
+        if out is not None and not isinstance(out, str):
+            raise ValueError("%s.out 必须是路径字符串或 null" % field)
+        # body 可以是任意合法 JSON 值，不按端点 schema 猜测。
+
+
 def cmd_run(args):
     """按工作流文件执行，产出可复现的溯源清单。
 
@@ -1187,9 +1243,16 @@ def cmd_run(args):
     if not wf_path.exists():
         fail(EXIT_USAGE, "工作流文件不存在: %s" % wf_path)
     try:
-        wf = json.loads(wf_path.read_text(encoding="utf-8"))
+        wf = cyrest.parse_finite_json(wf_path.read_text(encoding="utf-8"))
+    except cyrest.NonFiniteJsonNumber:
+        fail(EXIT_USAGE, "工作流包含非标准数值或超出有限浮点范围")
     except ValueError as exc:
         fail(EXIT_USAGE, "工作流文件不是合法 JSON: %s" % exc)
+    try:
+        _validate_workflow_shape(wf)
+    except ValueError as exc:
+        fail(EXIT_USAGE, "工作流结构无效: %s" % exc)
+
     base = cyrest.resolve_base_url(args.base_url, args.port)
 
     # 工作流里的相对路径一律相对**工作流文件所在目录**解析，而不是进程 cwd。
@@ -1235,7 +1298,7 @@ def cmd_run(args):
         "ok": True,
     }
 
-    for idx, step in enumerate(wf.get("steps", [])):
+    for idx, step in enumerate(wf["steps"]):
         entry = {"index": idx}
         try:
             if "command" in step:
