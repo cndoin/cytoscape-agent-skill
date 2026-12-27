@@ -976,5 +976,300 @@ class TestBinaryDownloadContract(unittest.TestCase):
             srv.server_close()
 
 
+class TestAtomicRestExport(unittest.TestCase):
+    """实际 CLI + loopback HTTP：失败的导出不能改写已发布产物。"""
+
+    sentinel = b"previous valid output"
+    block = b"a" * (1 << 16)
+    fast_body = bytes(range(256)) * 16
+
+    def setUp(self):
+        import http.server
+        import threading
+
+        fixture = self
+        self.release = threading.Event()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):                        # noqa: N802
+                operation = self.path.rsplit("/", 1)[-1]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                if operation == "chunked":
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"100\r\nabc")
+                    self.wfile.flush()
+                    return
+                if operation in ("short", "stall", "slow-short"):
+                    count = 3 if operation == "slow-short" else 2
+                    self.send_header("Content-Length", str(count * len(fixture.block)))
+                    self.end_headers()
+                    self.wfile.write(fixture.block)
+                    self.wfile.flush()
+                    if operation != "short":
+                        fixture.release.wait(20)
+                    if operation == "slow-short":
+                        self.wfile.write(fixture.block)
+                        self.wfile.flush()
+                    # 故意提前断开：不能完成声明的长度。
+                    return
+                self.send_header("Content-Length", str(len(fixture.fast_body)))
+                self.end_headers()
+                self.wfile.write(fixture.fast_body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._close_server)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.dest = self.root / "export.bin"
+        self.dest.write_bytes(self.sentinel)
+
+    def _close_server(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def _argv(self, operation, timeout=10):
+        return [sys.executable, str(SCRIPTS / "cyctl.py"), "rest", "GET", operation,
+                "--base-url", "http://127.0.0.1:%d/v1" % self.server.server_port,
+                "--timeout", str(timeout), "--out", str(self.dest)]
+
+    def _run(self, operation, timeout=10):
+        return subprocess.run(self._argv(operation, timeout), capture_output=True,
+                              text=True, encoding="utf-8", timeout=30)
+
+    def _failure_keeps_sentinel(self, proc, expected_code=cyctl.EXIT_REMOTE):
+        self.assertEqual(proc.returncode, expected_code, proc.stdout + proc.stderr)
+        self.assertFalse(json.loads(proc.stdout)["ok"])
+        self.assertEqual(self.dest.read_bytes(), self.sentinel)
+        self.assertEqual(set(self.root.iterdir()), {self.dest}, "残留下载临时文件")
+
+    def test_truncated_content_length_preserves_existing_output(self):
+        self._failure_keeps_sentinel(self._run("short"))
+
+    def test_truncated_chunked_response_is_remote_failure(self):
+        self._failure_keeps_sentinel(self._run("chunked"))
+
+    def test_read_timeout_preserves_existing_output(self):
+        self._failure_keeps_sentinel(self._run("stall", timeout=0.5))
+
+    def test_failed_concurrent_download_cannot_corrupt_successful_output(self):
+        import time
+
+        # A 写完第一个块后暂停，B 完整下载到同一个目标并成功发布，再放行失败的 A。
+        # 旧实现共用 dest.part，A 的文件描述符仍指向 B 已替换到 dest 的文件。
+        slow = subprocess.Popen(self._argv("slow-short"), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        try:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if any(p != self.dest and p.is_file() and
+                       p.stat().st_size >= len(self.block)
+                       for p in self.root.iterdir()):
+                    break
+                if slow.poll() is not None:
+                    self.fail("慢请求提前退出：%r" % (slow.communicate(),))
+                time.sleep(0.02)
+            else:
+                self.fail("慢请求未写完第一个块")
+            self.assertEqual(self.dest.read_bytes(), self.sentinel)
+            fast = self._run("fast")
+            self.assertEqual(fast.returncode, cyctl.EXIT_OK, fast.stdout + fast.stderr)
+            report = json.loads(fast.stdout)
+            self.assertTrue(report["ok"])
+            self.assertEqual(self.dest.read_bytes(), self.fast_body)
+            self.assertEqual(report["sha256"], hashlib.sha256(self.fast_body).hexdigest())
+            self.release.set()
+            stdout, stderr = slow.communicate(timeout=20)
+            self.assertEqual(slow.returncode, cyctl.EXIT_REMOTE, stdout + stderr)
+            self.assertFalse(json.loads(stdout)["ok"])
+            self.assertEqual(hashlib.sha256(self.dest.read_bytes()).hexdigest(),
+                             report["sha256"], "失败的并发导出破坏了成功产物")
+            self.assertEqual(set(self.root.iterdir()), {self.dest}, "残留下载临时文件")
+        finally:
+            self.release.set()
+            if slow.poll() is None:
+                slow.kill()
+            slow.communicate(timeout=5)
+
+    def test_replace_failure_keeps_existing_directory_and_cleans_tempfile(self):
+        self.dest.unlink()
+        self.dest.mkdir()
+        child = self.dest / "existing.txt"
+        child.write_bytes(self.sentinel)
+        proc = self._run("fast")
+        self.assertEqual(proc.returncode, cyctl.EXIT_USAGE, proc.stdout + proc.stderr)
+        self.assertFalse(json.loads(proc.stdout)["ok"])
+        self.assertEqual(child.read_bytes(), self.sentinel)
+        self.assertEqual(set(self.root.iterdir()), {self.dest}, "替换失败后残留临时文件")
+
+
+class TestRestJsonResponseContract(unittest.TestCase):
+    """真实 CLI + loopback HTTP：JSON 协议错误不得被当作成功。"""
+
+    marker = "SYNTHETIC_PRIVATE_RESPONSE"
+    broken = b'{"label":"SYNTHETIC_PRIVATE_RESPONSE",'
+    bad_utf8 = b'{"label":"SYNTHETIC_PRIVATE_RESPONSE\xff"}'
+    plain = b"synthetic help line"
+    binary = bytes(range(256))
+
+    def setUp(self):
+        import http.server
+        import threading
+
+        fixture = self
+        self.calls = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def _response(self):
+                fixture.calls.append((self.command, self.path, self.headers.get("Accept")))
+                operation = self.path.rsplit("/", 1)[-1]
+                status, ctype, data = {
+                    "v1": (200, "application/json", b'{"allAppsStarted":true}'),
+                    "version": (200, "application/json", b'{"cytoscapeVersion":"3.10.5"}'),
+                    "broken": (200, "Application/JSON; charset=UTF-8", fixture.broken),
+                    "bad-utf8": (200, "application/json", fixture.bad_utf8),
+                    "suffix": (200, "application/vnd.synthetic+json", fixture.broken),
+                    "no-type": (200, None, fixture.broken),
+                    "whitespace": (200, "application/json", b" \n"),
+                    "plain": (200, "text/plain", fixture.plain),
+                    "untyped-text": (200, None, fixture.plain),
+                    "valid": (200, "application/json", '{"label":"合成"}'.encode("utf-8")),
+                    "scalar": (200, "application/json", b"false"),
+                    "null": (200, "application/json", b"null"),
+                    "empty": (200, "application/json", b""),
+                    "no-content": (204, "application/json", b""),
+                    "binary": (200, "application/octet-stream", fixture.binary),
+                    "never": (200, "application/json", b"{}"),
+                }.get(operation, (404, "text/plain", b"unknown synthetic operation"))
+                self.send_response(status)
+                if ctype is not None:
+                    self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            def do_GET(self):                        # noqa: N802
+                self._response()
+
+            def do_HEAD(self):                       # noqa: N802
+                self._response()
+
+            def do_POST(self):                       # noqa: N802
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self._response()
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._close_server)
+
+    def _close_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def _run(self, *args):
+        argv = [sys.executable, str(SCRIPTS / "cyctl.py"), *args,
+                "--base-url", "http://127.0.0.1:%d/v1" % self.server.server_port]
+        return subprocess.run(argv, capture_output=True, text=True,
+                              encoding="utf-8", timeout=30)
+
+    def _assert_remote_protocol_error(self, proc):
+        self.assertNotIn(self.marker, proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, cyctl.EXIT_REMOTE, proc.stdout + proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["kind"], "remote")
+        self.assertEqual(result["http_status"], 200)
+        self.assertIsNone(result["body"])
+
+    def test_malformed_json_is_not_success_or_echoed(self):
+        for operation, accept in (("broken", None), ("bad-utf8", None),
+                                  ("suffix", None), ("no-type", None),
+                                  ("whitespace", None), ("broken", "text/plain")):
+            with self.subTest(operation=operation, accept=accept):
+                args = ["rest", "GET", operation]
+                if accept is not None:
+                    args.extend(["--accept", accept])
+                before = len(self.calls)
+                proc = self._run(*args)
+                self.assertEqual(len(self.calls) - before, 1, "协议错误不应重试")
+                self._assert_remote_protocol_error(proc)
+
+    def test_valid_json_plain_and_empty_responses_remain_compatible(self):
+        for method, operation, accept, expected in (
+            ("GET", "valid", None, {"label": "合成"}),
+            ("GET", "scalar", None, False),
+            ("GET", "null", None, None),
+            ("GET", "plain", "text/plain", self.plain.decode()),
+            ("GET", "plain", None, self.plain.decode()),
+            ("GET", "untyped-text", "text/plain", self.plain.decode()),
+            ("GET", "untyped-text", "*/*", self.plain.decode()),
+            ("GET", "empty", None, None),
+            ("GET", "no-content", None, None),
+            ("HEAD", "valid", None, None),
+        ):
+            with self.subTest(method=method, operation=operation, accept=accept):
+                args = ["rest", method, operation]
+                if accept is not None:
+                    args.extend(["--accept", accept])
+                proc = self._run(*args)
+                self.assertEqual(proc.returncode, cyctl.EXIT_OK, proc.stdout + proc.stderr)
+                result = json.loads(proc.stdout)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["result"], expected)
+
+    def test_binary_out_still_preserves_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "synthetic.bin"
+            proc = self._run("rest", "GET", "binary", "--accept",
+                             "application/octet-stream", "--out", str(dest))
+            self.assertEqual(proc.returncode, cyctl.EXIT_OK, proc.stdout + proc.stderr)
+            result = json.loads(proc.stdout)
+            self.assertEqual(self.calls[-1][2], "application/octet-stream")
+            self.assertEqual(dest.read_bytes(), self.binary)
+            self.assertEqual(result["sha256"], hashlib.sha256(self.binary).hexdigest())
+
+    def test_command_protocol_error_is_not_retried(self):
+        proc = self._run("cmd", "synthetic broken")
+        self.assertEqual(self.calls, [("POST", "/v1/commands/synthetic/broken",
+                                       "application/json")])
+        self._assert_remote_protocol_error(proc)
+
+    def test_workflow_stops_before_next_step_on_protocol_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            wf = Path(td) / "workflow.json"
+            wf.write_text(json.dumps({"steps": [
+                {"rest": {"operation": "broken"}},
+                {"rest": {"operation": "never"}},
+            ]}), encoding="utf-8")
+            proc = self._run("run", str(wf))
+            self.assertNotIn(self.marker, proc.stdout + proc.stderr)
+            self.assertEqual(proc.returncode, cyctl.EXIT_REMOTE, proc.stdout + proc.stderr)
+            result = json.loads(proc.stdout)
+            self.assertFalse(result["ok"])
+            self.assertEqual(len(result["steps"]), 1)
+            self.assertFalse(result["steps"][0]["ok"])
+            self.assertEqual([call[1] for call in self.calls],
+                             ["/v1", "/v1/version", "/v1/broken"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
