@@ -835,6 +835,76 @@ class TestBinaryDownloadContract(unittest.TestCase):
         cmds = {c["name"]: c for c in json.loads(r.stdout)["commands"]}
         self.assertIn("--out", cmds["rest"]["args"])
 
+    def test_cli_rest_negotiates_default_and_explicit_accept(self):
+        """CLI --out 只改变默认 Accept，不能改写显式要求的表示格式。"""
+        import http.server
+        import threading
+
+        seen = []
+        json_body = b'{"networks":[101]}'
+        binary_body = bytes(range(256))
+        text_body = b"synthetic network"
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):                        # noqa: N802
+                accept = self.headers.get("Accept")
+                seen.append(accept)
+                ctype, body = {
+                    "application/json": ("application/json", json_body),
+                    "*/*": ("application/octet-stream", binary_body),
+                    "text/plain": ("text/plain", text_body),
+                }[accept]
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), H)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                base = [sys.executable, str(SCRIPTS / "cyctl.py"), "rest",
+                        "GET", "synthetic", "--base-url",
+                        "http://127.0.0.1:%d/v1" % server.server_port]
+                for supplied, out, expected_accept, expected_body in (
+                    (None, False, "application/json", json_body),
+                    (None, True, "*/*", binary_body),
+                    ("application/json", True, "application/json", json_body),
+                    ("text/plain", True, "text/plain", text_body),
+                    ("text/plain", False, "text/plain", text_body),
+                ):
+                    with self.subTest(supplied=supplied, out=out):
+                        argv = list(base)
+                        if supplied is not None:
+                            argv += ["--accept", supplied]
+                        dest = Path(td) / "result"
+                        if out:
+                            argv += ["--out", str(dest)]
+                        proc = subprocess.run(argv, capture_output=True, text=True,
+                                              encoding="utf-8", timeout=30)
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                        result = json.loads(proc.stdout)
+                        self.assertTrue(result["ok"])
+                        self.assertEqual(seen[-1], expected_accept)
+                        if out:
+                            self.assertEqual(result["accept"], expected_accept)
+                            self.assertEqual(dest.read_bytes(), expected_body)
+                            self.assertEqual(result["sha256"],
+                                             hashlib.sha256(expected_body).hexdigest())
+                        elif expected_accept == "application/json":
+                            self.assertEqual(result["result"], json.loads(expected_body))
+                        else:
+                            self.assertEqual(result["result"], expected_body.decode("utf-8"))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
     def test_bytes_are_written_verbatim(self):
         payload = bytes(range(256)) * 8          # 含 0x00 与所有非法 UTF-8 序列
         srv = _TinyServer(payload, "application/octet-stream")

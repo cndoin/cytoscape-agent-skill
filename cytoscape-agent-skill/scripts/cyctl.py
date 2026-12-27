@@ -1126,10 +1126,9 @@ def cmd_do_rest(args):
             fail(EXIT_USAGE, "--body 不是合法 JSON: %s" % exc)
     if args.out:
         # 二进制/大文件走字节通道，见 cyrest.cyrest_download 的说明。
-        # 这里只在用户**没有显式指定** --accept 时才放开为 */*：
-        # `application/json` 是 argparse 的默认值，而二进制端点对 Accept 敏感
-        # （.pdf / .svg 发 json 会 406，实测），不能让它挡住导出。
-        accept = "*/*" if args.accept == "application/json" else args.accept
+        # 只在用户没有指定 --accept 时放开为 */*，避免二进制端点的 406。
+        # 显式 application/json 也是有效选择（如导出 JSON），不可被改写。
+        accept = "*/*" if args.accept is None else args.accept
         try:
             info = cyrest.cyrest_download(
                 args.operation, base, args.out, method=args.method,
@@ -1147,7 +1146,8 @@ def cmd_do_rest(args):
     try:
         result, raw, status = cyrest.call_operation(
             args.operation, base, method=args.method, params=params or None,
-            body=body, timeout=args.timeout, accept=args.accept)
+            body=body, timeout=args.timeout,
+            accept="application/json" if args.accept is None else args.accept)
     except cyrest.CyRestError as exc:
         emit({"ok": False, "operation": args.operation, **exc.to_dict()})
         return _exit_for(exc)
@@ -1901,7 +1901,7 @@ def build_parser():
     sp.add_argument("operation", help="如 networks / styles/Directed")
     sp.add_argument("--param", action="append", help="query 参数 k=v，可重复")
     sp.add_argument("--body", default=None, help="JSON 请求体")
-    sp.add_argument("--accept", default="application/json",
+    sp.add_argument("--accept", default=None,
                     help="Accept 头。help 类端点（commands / commands/{ns}）"
                          "只接受 text/plain，发默认的 json 会得到 HTTP 406")
     sp.add_argument("--out", default=None,
